@@ -6,6 +6,8 @@ struct WeatherData: Codable {
     let weatherCode: Int
     let location: String
 
+    static let offline = WeatherData(temperature: 0, weatherCode: -1, location: "LOCAL")
+
     enum CodingKeys: String, CodingKey {
         case temperature
         case weatherCode = "weather_code"
@@ -13,132 +15,231 @@ struct WeatherData: Codable {
     }
 }
 
+/// Keeps the dashboard weather up to date and rides out short location and network failures:
+/// it falls back to the last known place, keeps showing the last weather, and retries soon.
+/// All state is used on the main thread only.
 final class WeatherService: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
-    private var completion: ((WeatherData) -> Void)?
-    private var timeoutWorkItem: DispatchWorkItem?
+    private struct Place: Codable {
+        let latitude: Double
+        let longitude: Double
+        let name: String
+    }
 
-    override init() {
+    private struct Report: Codable {
+        let weather: WeatherData
+        let date: Date
+    }
+
+    private static let placeKey = "weather.lastPlace"
+    private static let reportKey = "weather.lastReport"
+
+    var onUpdate: ((WeatherData) -> Void)?
+
+    private let manager: CLLocationManager
+    private let session: URLSession
+    private let defaults: UserDefaults
+    private let placeName: (CLLocation, @escaping (String?) -> Void) -> Void
+    private let locationTimeout: TimeInterval
+    private let retryDelay: TimeInterval
+    private let maxReportAge: TimeInterval
+
+    /// Identifies the current refresh, so late answers of an older one are ignored.
+    private var attempt = 0
+    private var isWaitingForLocation = false
+    private var isWaitingForPermission = false
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var retryWorkItem: DispatchWorkItem?
+
+    init(
+        manager: CLLocationManager = CLLocationManager(),
+        session: URLSession = .shared,
+        defaults: UserDefaults = .standard,
+        placeName: @escaping (CLLocation, @escaping (String?) -> Void) -> Void = WeatherService.reverseGeocode,
+        locationTimeout: TimeInterval = 7,
+        retryDelay: TimeInterval = 30,
+        maxReportAge: TimeInterval = 3 * 60 * 60
+    ) {
+        self.manager = manager
+        self.session = session
+        self.defaults = defaults
+        self.placeName = placeName
+        self.locationTimeout = locationTimeout
+        self.retryDelay = retryDelay
+        self.maxReportAge = maxReportAge
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyKilometer
     }
 
-    func current(completion: @escaping (WeatherData) -> Void) {
-        self.completion = completion
+    func refresh() {
+        stop()
+        isWaitingForLocation = true
 
-        let status = manager.authorizationStatus
-        if status == .notDetermined {
+        if manager.authorizationStatus == .notDetermined {
+            isWaitingForPermission = true
             manager.requestWhenInUseAuthorization()
         }
-        manager.requestLocation()
+        manager.startUpdatingLocation()
 
         let timeout = DispatchWorkItem { [weak self] in
-            self?.fallbackToIP()
+            self?.locationUnavailable()
         }
         timeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 7, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + locationTimeout, execute: timeout)
     }
 
-    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        timeoutWorkItem?.cancel()
-        guard let location = locations.last else {
-            fallbackToIP()
-            return
-        }
+    func stop() {
+        attempt += 1
+        retryWorkItem?.cancel()
+        finishLocating()
+    }
 
-        let geocoder = CLGeocoder()
-        geocoder.reverseGeocodeLocation(location) { [weak self] placemarks, _ in
-            let name = placemarks?.first?.locality
-                ?? placemarks?.first?.subAdministrativeArea
-                ?? placemarks?.first?.administrativeArea
-                ?? "LOCAL"
-            self?.fetchWeather(
-                latitude: location.coordinate.latitude,
-                longitude: location.coordinate.longitude,
-                locationName: name
-            )
+    // MARK: - Location
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard isWaitingForLocation, let location = locations.last else { return }
+        finishLocating()
+
+        let attempt = attempt
+        placeName(location) { [weak self] name in
+            DispatchQueue.main.async {
+                guard let self, attempt == self.attempt else { return }
+                let place = Place(
+                    latitude: location.coordinate.latitude,
+                    longitude: location.coordinate.longitude,
+                    name: name ?? "LOCAL"
+                )
+                self.save(place, forKey: Self.placeKey)
+                self.fetchWeather(for: place)
+            }
         }
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        timeoutWorkItem?.cancel()
-        fallbackToIP()
+        // "Location unknown" is temporary: Core Location keeps trying, and the timeout ends the wait.
+        if (error as? CLError)?.code == .locationUnknown { return }
+        locationUnavailable()
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        if manager.authorizationStatus == .denied || manager.authorizationStatus == .restricted {
-            fallbackToIP()
+        switch manager.authorizationStatus {
+        case .notDetermined:
+            break
+        case .denied, .restricted:
+            isWaitingForPermission = false
+            locationUnavailable()
+        default:
+            guard isWaitingForPermission else { return }
+            isWaitingForPermission = false
+            refresh()
         }
     }
 
-    private func fallbackToIP() {
-        guard let url = URL(string: "https://ipwho.is/") else {
-            finishOffline()
-            return
+    private func finishLocating() {
+        isWaitingForLocation = false
+        timeoutWorkItem?.cancel()
+        manager.stopUpdatingLocation()
+    }
+
+    private func locationUnavailable() {
+        guard isWaitingForLocation else { return }
+        finishLocating()
+
+        let status = manager.authorizationStatus
+        if status == .denied || status == .restricted {
+            defaults.removeObject(forKey: Self.placeKey)
         }
 
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard
-                let data,
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let lat = json["latitude"] as? Double,
-                let lon = json["longitude"] as? Double
-            else {
-                self?.finishOffline()
+        if let place = load(Place.self, forKey: Self.placeKey) {
+            fetchWeather(for: place)
+        } else {
+            lookUpPlaceByIP()
+        }
+    }
+
+    private static func reverseGeocode(_ location: CLLocation, completion: @escaping (String?) -> Void) {
+        CLGeocoder().reverseGeocodeLocation(location) { placemarks, _ in
+            let placemark = placemarks?.first
+            completion(placemark?.locality ?? placemark?.subAdministrativeArea ?? placemark?.administrativeArea)
+        }
+    }
+
+    // MARK: - Network
+
+    private func lookUpPlaceByIP() {
+        fetchJSON(URL(string: "https://ipwho.is/")!) { service, json in
+            guard let latitude = json?["latitude"] as? Double,
+                  let longitude = json?["longitude"] as? Double else {
+                service.fail()
                 return
             }
-
-            let name = (json["city"] as? String)
-                ?? (json["region"] as? String)
-                ?? "LOCAL"
-
-            self?.fetchWeather(latitude: lat, longitude: lon, locationName: name)
-        }.resume()
+            let name = (json?["city"] as? String) ?? (json?["region"] as? String) ?? "LOCAL"
+            service.fetchWeather(for: Place(latitude: latitude, longitude: longitude, name: name))
+        }
     }
 
-    private func fetchWeather(latitude: Double, longitude: Double, locationName: String) {
-        var c = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
-        c.queryItems = [
-            URLQueryItem(name: "latitude", value: String(latitude)),
-            URLQueryItem(name: "longitude", value: String(longitude)),
+    private func fetchWeather(for place: Place) {
+        var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        components.queryItems = [
+            URLQueryItem(name: "latitude", value: String(place.latitude)),
+            URLQueryItem(name: "longitude", value: String(place.longitude)),
             URLQueryItem(name: "current", value: "temperature_2m,weather_code"),
             URLQueryItem(name: "timezone", value: "auto")
         ]
 
-        guard let url = c.url else {
-            finishOffline()
-            return
-        }
-
-        URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            guard
-                let data,
-                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                let current = json["current"] as? [String: Any],
-                let temp = current["temperature_2m"] as? Double,
-                let code = current["weather_code"] as? Int
-            else {
-                self?.finishOffline()
+        fetchJSON(components.url!) { service, json in
+            guard let current = json?["current"] as? [String: Any],
+                  let temperature = current["temperature_2m"] as? Double,
+                  let code = current["weather_code"] as? Int else {
+                service.fail()
                 return
             }
-
-            self?.finish(WeatherData(
-                temperature: Int(temp.rounded()),
+            let weather = WeatherData(
+                temperature: Int(temperature.rounded()),
                 weatherCode: code,
-                location: locationName.uppercased()
-            ))
+                location: place.name.uppercased()
+            )
+            service.save(Report(weather: weather, date: Date()), forKey: Self.reportKey)
+            service.onUpdate?(weather)
+        }
+    }
+
+    /// Calls back on the main thread, and only while the refresh that asked is still the current one.
+    private func fetchJSON(_ url: URL, completion: @escaping (WeatherService, [String: Any]?) -> Void) {
+        let attempt = attempt
+        let request = URLRequest(url: url, timeoutInterval: 15)
+        session.dataTask(with: request) { [weak self] data, _, _ in
+            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            DispatchQueue.main.async {
+                guard let self, attempt == self.attempt else { return }
+                completion(self, json)
+            }
         }.resume()
     }
 
-    private func finishOffline() {
-        finish(WeatherData(temperature: 0, weatherCode: -1, location: "LOCAL"))
+    /// Shows the last weather while it is recent enough, otherwise "Offline", and tries again soon.
+    private func fail() {
+        if let report = load(Report.self, forKey: Self.reportKey),
+           abs(report.date.timeIntervalSinceNow) < maxReportAge {
+            onUpdate?(report.weather)
+        } else {
+            onUpdate?(.offline)
+        }
+
+        let retry = DispatchWorkItem { [weak self] in
+            self?.refresh()
+        }
+        retryWorkItem = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay, execute: retry)
     }
 
-    private func finish(_ data: WeatherData) {
-        DispatchQueue.main.async { [weak self] in
-            self?.completion?(data)
-            self?.completion = nil
-        }
+    // MARK: - Storage
+
+    private func save<T: Encodable>(_ value: T, forKey key: String) {
+        defaults.set(try? JSONEncoder().encode(value), forKey: key)
+    }
+
+    private func load<T: Decodable>(_ type: T.Type, forKey key: String) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
     }
 }

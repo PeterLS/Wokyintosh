@@ -16,9 +16,13 @@ final class NativeBridge {
     }
 
     func start() {
+        weather.onUpdate = { [weak self] data in
+            self?.send(function: "window.WokyintoshNative.updateWeather", payload: data)
+        }
+
         pushSystem()
         pushNowPlaying()
-        pushWeather()
+        weather.refresh()
 
         systemTimer = Timer.scheduledTimer(withTimeInterval: 2.2, repeats: true) { [weak self] _ in
             self?.pushSystem()
@@ -27,7 +31,7 @@ final class NativeBridge {
             self?.pushNowPlaying()
         }
         weatherTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
-            self?.pushWeather()
+            self?.weather.refresh()
         }
 
         RunLoop.main.add(systemTimer!, forMode: .common)
@@ -39,6 +43,7 @@ final class NativeBridge {
         systemTimer?.invalidate()
         musicTimer?.invalidate()
         weatherTimer?.invalidate()
+        weather.stop()
     }
 
     private func pushSystem() {
@@ -50,12 +55,6 @@ final class NativeBridge {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let data = self?.nowPlaying.snapshot() ?? NowPlayingData.empty
             self?.send(function: "window.WokyintoshNative.updateNowPlaying", payload: data)
-        }
-    }
-
-    private func pushWeather() {
-        weather.current { [weak self] data in
-            self?.send(function: "window.WokyintoshNative.updateWeather", payload: data)
         }
     }
 

@@ -37,8 +37,9 @@ It started as a personal project for my M5 Retro Dock Station, but I decided to 
 This is a fork of [SalarFarahani/Wokyintosh](https://github.com/SalarFarahani/Wokyintosh).
 
 - **Fixed the RAM usage reading.** The original formula (`active + inactive + wired + compressed`) counted the macOS file cache as used memory, so the dashboard stayed at around 96% almost all the time. RAM usage is now calculated as total memory minus free memory and cached files, which matches "Memory Used" in Activity Monitor.
+- **Weather no longer drops to "Offline" on short failures.** If macOS can't determine the location, the last known place is used. If the weather service can't be reached, the last weather stays on screen for up to 3 hours. Failed updates are retried after 30 seconds instead of 10 minutes, and granting location access updates the weather right away.
 
-The 1.0.0 download linked on this page is the original release and does not include this change. To get it, [build from source](#build-from-source).
+The 1.0.0 download linked on this page is the original release and does not include these changes. To get them, [build from source](#build-from-source).
 
 ## Features
 
@@ -100,6 +101,7 @@ Wokyintosh is designed to run locally on your Mac.
 - No Wokyintosh account is required.
 - Version 1.0 does not include analytics.
 - Weather uses your approximate location when permission is granted.
+- The last location and weather are stored locally on your Mac. The stored location is deleted if you deny location access.
 - Playback information is read locally through macOS automation.
 
 ## Build from source
