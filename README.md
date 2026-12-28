@@ -32,6 +32,14 @@ It started as a personal project for my M5 Retro Dock Station, but I decided to 
 
 > Wokyintosh — A Mac System Monitor for Team Wokyis, by Salar Farahani ;-)
 
+## What's changed in this fork
+
+This is a fork of [SalarFarahani/Wokyintosh](https://github.com/SalarFarahani/Wokyintosh).
+
+- **Fixed the RAM usage reading.** The original formula (`active + inactive + wired + compressed`) counted the macOS file cache as used memory, so the dashboard stayed at around 96% almost all the time. RAM usage is now calculated as total memory minus free memory and cached files, which matches "Memory Used" in Activity Monitor.
+
+The 1.0.0 download linked on this page is the original release and does not include this change. To get it, [build from source](#build-from-source).
+
 ## Features
 
 - Live CPU usage

@@ -79,14 +79,19 @@ final class SystemMonitor {
         guard result == KERN_SUCCESS else { return 0 }
 
         let pageSize = UInt64(vm_kernel_page_size)
-        let active = UInt64(vmStats.active_count) * pageSize
-        let inactive = UInt64(vmStats.inactive_count) * pageSize
-        let wired = UInt64(vmStats.wire_count) * pageSize
-        let compressed = UInt64(vmStats.compressor_page_count) * pageSize
-        let used = active + inactive + wired + compressed
         let total = ProcessInfo.processInfo.physicalMemory
-
         guard total > 0 else { return 0 }
+
+        // Match Activity Monitor's "Memory Used": everything except free memory and cached files.
+        // Active/inactive pages also hold the file cache, which macOS reclaims on demand,
+        // so summing them keeps the reading near 100%.
+        // free_count includes speculative pages, which are already part of external_page_count.
+        let freeCount = UInt64(vmStats.free_count)
+        let free = freeCount - min(freeCount, UInt64(vmStats.speculative_count))
+        let cached = UInt64(vmStats.external_page_count) + UInt64(vmStats.purgeable_count)
+        let available = min(total, (free + cached) * pageSize)
+        let used = total - available
+
         return max(0, min(100, Double(used) / Double(total) * 100))
     }
 
